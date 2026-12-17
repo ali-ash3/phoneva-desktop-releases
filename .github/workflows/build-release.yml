@@ -1,0 +1,85 @@
+# Builds the Windows installers of the Phoneva desktop app from the private
+# phoneva-web repository (read-only deploy key in the WEB_DEPLOY_KEY secret)
+# and publishes them as a Release of THIS repository, where installed apps look
+# for updates and where the download links point. Nothing is downloaded to
+# anyone's computer in between.
+#
+# Run it: Actions -> "Build and release" -> Run workflow, after raising
+# "version" in phoneva-web/desktop/package.json and pushing it to main.
+# It never overwrites a release: raise the version instead.
+#
+# Release files:
+#   Phoneva-Setup-<version>.exe, its .blockmap and latest.yml: what the app
+#     downloads on Help -> Check for updates;
+#   Phoneva-Setup-saim.exe, Phoneva-Setup-alashraf.exe: the first install for
+#     each shop, which opens that shop straight away.
+# Not code-signed: Windows shows "unknown publisher" at the first install.
+name: Build and release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: web/desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ali-ash3/phoneva-web
+          ref: main
+          ssh-key: ${{ secrets.WEB_DEPLOY_KEY }}
+          path: web
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/desktop/package-lock.json
+
+      - run: npm ci
+
+      - run: npm test
+
+      - name: Stop if this version is already released
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if gh release view "v$VERSION" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release v$VERSION already exists. Raise the version in desktop/package.json." >&2
+            exit 1
+          fi
+
+      - name: Build the installers
+        run: |
+          node scripts/fetch-tools.js win
+          # the plain installer, and the update file the app reads
+          npx electron-builder --win --publish never
+          # one installer per shop, with the shop's address built in
+          npx electron-builder --win --publish never -c.directories.output=dist-saim \
+            -c.extraMetadata.phonevaShop=saim-mobiles.vercel.app '-c.nsis.artifactName=Phoneva-Setup-saim.${ext}'
+          npx electron-builder --win --publish never -c.directories.output=dist-alashraf \
+            -c.extraMetadata.phonevaShop=alashrafmobiles.vercel.app '-c.nsis.artifactName=Phoneva-Setup-alashraf.${ext}'
+          mkdir release
+          cp dist/Phoneva-Setup-*.exe dist/Phoneva-Setup-*.exe.blockmap dist/latest.yml release/
+          cp dist-saim/Phoneva-Setup-saim.exe dist-alashraf/Phoneva-Setup-alashraf.exe release/
+          ls -l release
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          grep -q "version: $VERSION" release/latest.yml
+          gh release create "v$VERSION" -R "${{ github.repository }}" \
+            --title "Phoneva desktop $VERSION" \
+            --notes "Phoneva desktop $VERSION for Windows. First install: Phoneva-Setup-saim.exe or Phoneva-Setup-alashraf.exe. The installed app updates itself from Help -> Check for updates." \
+            release/*
